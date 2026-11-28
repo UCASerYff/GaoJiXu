@@ -36,7 +36,9 @@ import Foundation
         id: "\(rebound.id)|daily|2026-11-03", subscriptionID: retained.id,
         date: now.addingTimeInterval(86_400), recordedAt: now.addingTimeInterval(86_400)),
     ]
-    try MonthlyFinanceMigration.initializeNew(directory: directory, legacyEvidence: [])
+    let missingLegacy = directory.deletingLastPathComponent()
+      .appendingPathComponent("subscription-deletion-legacy.sqlite")
+    try MonthlyFinanceMigration.initializeNew(directory: directory, legacyEvidence: [missingLegacy])
     let db = try MonthlyFinanceDatabase(directory: directory, readOnly: false)
     try db.transaction {
       $0.subscriptions = [removed, retained]
