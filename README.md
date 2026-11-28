@@ -2,18 +2,18 @@
 
 独立 macOS 记账与积蓄管理应用，包含个人账本、固定收支、攒钱目标、勇者冒险和桌面小组件。
 
-**当前公开的 macOS 发行版是 V4.06（构建 7）。** 本仓库的 macOS 源码为 V4.07（构建 9），Windows 源码为 V4.07（构建 10）。
+当前源码为 **V4.08**，macOS 构建号为 **10**，Windows 构建号为 **11**。公开安装包版本见对应平台的发行条目。
 
 ## 下载与安装
 
-从 [Releases](https://github.com/UCASerYff/GaoJiXu/releases/latest) 下载程序及同名 `.sha256` 文件。V4.06 程序包为 `GaoJiXu-4.06.zip`，源码包为 `GaoJiXu-4.06-source.zip`，二者均提供 SHA-256 文件。
+从 [发布列表](https://github.com/UCASerYff/GaoJiXu/releases) 选择 macOS 发行条目，下载其中的应用 ZIP 和同名 `.sha256` 文件。Windows 安装说明见 [Windows README](windows/README.md)。
 
 1. 支持 macOS 14 或更高版本、Apple Silicon；暂未提供 Intel 版本。
 2. 解压 ZIP，将 `搞积蓄.app` 拖入“应用程序”文件夹。
 3. 如果 macOS 拦截打开，请先确认软件来源，再进入“系统设置 → 隐私与安全性”，允许该应用打开。发行包使用 Apple Development 签名，未做 Apple 公证。
 4. 安装后运行一次，再从系统小组件列表添加本应用的小组件。
 
-下载后可在文件所在目录运行 `shasum -a 256 -c GaoJiXu-4.06.zip.sha256` 核验安装包；源码包可使用同名的 `.sha256` 文件核验。
+在下载目录核验 ZIP。运行 `shasum -a 256 -c` 并在命令末尾加上同一发行条目的实际 `.sha256` 文件名。
 
 ## 功能
 
@@ -47,13 +47,13 @@
 
 V4.0 从整合版拆分时保留业务历史、余额、库存、游戏进度、设置和全部附件。独立应用继续使用各自的数据目录，升级或替换应用程序不会删除这些数据。
 
-V4.07 将已有权益和领取历史留在原业务库，升级后继续使用同一月供数据库。
+已有权益和领取历史留在原月供数据库。V4.08 删除订阅时保留旧领取记录的原始归属。较早的 macOS 版本可能无法读取含已删除订阅归属的资料库。
 
-跨应用迁移使用单独的[离线迁移 CLI](Tools/IntegrateFinance.swift)，仅处理月供。它不会自动查找或停止正在运行的应用，也不创建备份或恢复副本。执行前须停止来源与目标写入并核验输入，给工具提供已冻结的月供 SQLite 一致快照（合并 WAL）；缺失或无法读取的输入不能视为空白。**只构建、安装或打开新版均不代表真实迁移已完成。**
+跨应用迁移使用单独的[离线迁移 CLI](Tools/IntegrateFinance.swift)，仅处理月供。执行前请停止来源与目标写入，并提供已冻结的月供 SQLite 一致快照（合并 WAL）。缺失或无法读取的输入会中止迁移。工具在私有事务目录的 `sources/monthly/snapshot.sqlite` 保留原始快照，以便重跑时核验已提交的事务。
 
 命令格式为 `IntegrateFinance --request /绝对路径/request.json`；`IntegrateFinance --help` 列出字段。请求须明确写入事务 UUID、冻结状态、输入文件 SHA-256、来源修订、目标目录、私有日志目录和共享提交标记位置。工具先核验并暂存月供，准备就绪后才发布提交标记、允许目标接管。已提交的事务核验当前资料，不会用旧输入覆盖后来修改的数据。完整逻辑见[迁移事务](Sources/FinanceIntegrationMigration.swift)。
 
-接收方现用资料、既有联合提交标记及防重复记录必须保留。迁移临时文件、日志和来源原始资料不随源码或程序发布，验收及依赖解除后按授权精确清理。
+接收方现用资料、既有联合提交标记、防重复记录和事务核验所需的原始归档都须保留。事务资料不随源码或程序发布。
 
 ## 从源码构建
 
@@ -70,7 +70,7 @@ V4.07 将已有权益和领取历史留在原业务库，升级后继续使用�
 在 GitHub 托管的 `macos-15` arm64 runner 上，可从待验收提交运行以下命令。脚本在临时检出中编译 Framework、宿主和 Widget，并运行隔离回归。该验证无需发布签名私钥。
 
 ```bash
-bash scripts/verify_macos.sh 4.07 9
+bash scripts/verify_macos.sh 4.08 10
 ```
 
 通过环境变量 `GAO_SIGNING_IDENTITY` 可指定签名证书。修改团队后也需调整 `scripts/install.sh` 中的团队检查。`dist/` 存放本地发行 ZIP 和校验文件，不提交到 Git；上传到 GitHub Releases。
@@ -83,6 +83,8 @@ bash scripts/verify_macos.sh 4.07 9
 - `Widgets/`：小组件；`Tests/`：回归验证。
 
 ## 版本更新
+
+V4.08 修复删除订阅时旧领取记录可能丢失的问题，保留每条历史记录及其原始归属。
 
 V4.07 移除固定收支中的权益模块、领取入口和权益小组件。固定收入确认、订阅支付、到期提醒和历史资料继续沿用原资料库。
 

@@ -518,21 +518,11 @@ def change_item(root, payload, now):
             ident = current["id"]
             state["payments"] = [row for row in state.get("payments", []) if row.get("subscriptionID") != ident]
             state["reviews"] = [row for row in state.get("reviews", []) if row.get("subscriptionID") != ident]
-            # Preserve historical claims with their detached legacy benefit so the shared schema keeps valid owners.
-            detached = {row["id"].casefold(): row["id"] for row in state.get("benefits", []) if row.get("subscriptionID") == ident}
-            claims = []
-            for row in state.get("claims", []):
-                if row.get("subscriptionID") == ident:
-                    owner = detached.get(row["id"].partition("|")[0].casefold())
-                    if not owner:
-                        continue
-                    row["subscriptionID"] = owner
-                claims.append(row)
-            state["claims"] = claims
             for key in ("benefits", "events"):
                 for row in state.get(key, []):
                     if row.get("subscriptionID") == ident:
                         row.pop("subscriptionID", None)
+            # The tombstone preserves the deleted subscription as the owner of legacy claims.
             state["tombstones"] = sorted(set(state.get("tombstones", [])) | {f"deleted|{ident}"})
     else:
         raise AppError("记录操作无效。", "invalid")

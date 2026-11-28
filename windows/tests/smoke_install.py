@@ -28,6 +28,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 WIDGET_TYPES = ("calendar", "net-worth", "expenses", "adventure")
 BENEFITS_LINK = "搞积蓄 - 权益打卡.lnk"
 BENEFITS_RETIREMENT_VERSION = (4, 7)
+CLAIM_OWNER_RETENTION_VERSION = (4, 8)
 APP_REGISTRY = r"Software\GaoSeries\GaoJiXu"
 PROTOCOL_REGISTRY = r"Software\Classes\gaojixu"
 SHELL_COMPONENTS = {"GaoJiXuProtocol", "GaoJiXuShortcuts"}
@@ -190,15 +191,28 @@ def msi_guid(identifier: uuid.UUID) -> str:
     return "{" + str(identifier).upper() + "}"
 
 
-def sandbox_properties(install: Path, state_key: str) -> dict[str, str]:
-    return {"INSTALLFOLDER": str(install), "GAOJIXU_STATE_KEY": state_key, "GAOJIXU_TEST_INSTALL": "1"}
+def sandbox_properties(install: Path, state_key: str, isolate_shell: bool) -> dict[str, str]:
+    values = {"INSTALLFOLDER": str(install), "GAOJIXU_STATE_KEY": state_key}
+    if not isolate_shell:
+        values["GAOJIXU_TEST_INSTALL"] = "1"
+    return values
 
 
 def isolated_directory_name(namespace: uuid.UUID) -> str:
     return f"GJ{namespace.hex[:6].upper()}|GaoJiXu-QA-{namespace.hex}"
 
 
-def update_identity(reference: Path, namespace: uuid.UUID, family: str, install: Path, state_key: str) -> str:
+def isolated_protocol_key(namespace: uuid.UUID) -> str:
+    return f"{PROTOCOL_REGISTRY}-installsmoke-{namespace.hex}"
+
+
+def isolated_app_id(namespace: uuid.UUID) -> str:
+    return f"{SHELL_APP_ID}.InstallSmoke.{namespace.hex}"
+
+
+def update_identity(
+    reference: Path, namespace: uuid.UUID, family: str, install: Path, state_key: str, isolate_shell: bool,
+) -> str:
     # Both versions use the same mapping so related-product and component behavior is preserved.
     original_family = msi_property(reference, "UpgradeCode")
     original_code = msi_property(reference, "ProductCode")
@@ -207,7 +221,10 @@ def update_identity(reference: Path, namespace: uuid.UUID, family: str, install:
     try:
         property_view = database.OpenView("SELECT `Property`, `Value` FROM `Property`")
         product = msi_guid(uuid.uuid5(namespace, original_code.lower()))
-        values = {"ProductCode": product, "UpgradeCode": family, **sandbox_properties(install, state_key)}
+        values = {"ProductCode": product, "UpgradeCode": family, **sandbox_properties(install, state_key, isolate_shell)}
+        if isolate_shell:
+            # An undefined property keeps WiX's original Shell registration conditions active.
+            assert not msi_records(database, "SELECT `Property` FROM `Property` WHERE `Property` = 'GAOJIXU_TEST_INSTALL'")
         property_view.Execute(None)
         while record := property_view.Fetch():
             key = record.GetString(1)
@@ -237,7 +254,8 @@ def update_identity(reference: Path, namespace: uuid.UUID, family: str, install:
             components.add(component)
             if component in SHELL_COMPONENTS:
                 assert record.GetString(3) == "NOT GAOJIXU_TEST_INSTALL"
-                record.SetString(3, "0")
+                if not isolate_shell:
+                    record.SetString(3, "0")
             record.SetString(2, msi_guid(uuid.uuid5(namespace, record.GetString(2).lower())))
             component_view.Modify(msilib.MSIMODIFY_UPDATE, record)
         component_view.Close()
@@ -254,25 +272,39 @@ def update_identity(reference: Path, namespace: uuid.UUID, family: str, install:
                 assert key == "[GAOJIXU_STATE_KEY]"
                 path = state_key
             elif component == "GaoJiXuProtocol":
-                assert key.startswith(PROTOCOL_REGISTRY)
-                path = state_key + r"\SuppressedProtocol" + key[len(PROTOCOL_REGISTRY):]
+                assert key == PROTOCOL_REGISTRY or key.startswith(PROTOCOL_REGISTRY + "\\")
+                base = isolated_protocol_key(namespace) if isolate_shell else state_key + r"\SuppressedProtocol"
+                path = base + key[len(PROTOCOL_REGISTRY):]
             else:
                 assert component == "GaoJiXuShortcuts" and key == APP_REGISTRY
-                path = state_key + r"\SuppressedShortcuts"
+                path = state_key + r"\ShellShortcuts"
             record.SetString(3, path)
             registry_view.Modify(msilib.MSIMODIFY_UPDATE, record)
         registry_view.Close()
-        directory_view = database.OpenView("SELECT `Directory`, `DefaultDir` FROM `Directory`")
+        directory_view = database.OpenView("SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`")
         directory_view.Execute(None)
         directories = set()
         while record := directory_view.Fetch():
             directory = record.GetString(1)
             if directory in {"INSTALLFOLDER", "GaoJiXuMenuFolder"}:
-                record.SetString(2, isolated_directory_name(namespace))
+                if isolate_shell and directory == "GaoJiXuMenuFolder":
+                    assert record.GetString(2) == "ProgramMenuFolder"
+                    # Windows Installer still runs CreateShortcuts against an actual folder in the test install.
+                    record.SetString(2, "INSTALLFOLDER")
+                record.SetString(3, isolated_directory_name(namespace))
                 directory_view.Modify(msilib.MSIMODIFY_UPDATE, record)
                 directories.add(directory)
         directory_view.Close()
         assert directories == {"INSTALLFOLDER", "GaoJiXuMenuFolder"}
+        if isolate_shell:
+            app_id_view = database.OpenView("SELECT `MsiShortcutProperty`, `PropertyKey`, `PropVariantValue` "
+                                           "FROM `MsiShortcutProperty`")
+            app_id_view.Execute(None)
+            while record := app_id_view.Fetch():
+                assert record.GetString(2) == "System.AppUserModel.ID" and record.GetString(3) == SHELL_APP_ID
+                record.SetString(3, isolated_app_id(namespace))
+                app_id_view.Modify(msilib.MSIMODIFY_UPDATE, record)
+            app_id_view.Close()
         database.Commit()
         return product
     finally:
@@ -297,12 +329,13 @@ def native_msi_database(path: Path, *, writable=False):
 
 def isolated_transform(
     package: Path, root: Path, namespace: uuid.UUID, family: str, install: Path, state_key: str,
+    isolate_shell: bool,
 ) -> tuple[str, str]:
     reference = root / f"identity-{msi_property(package, 'ProductVersion')}.msi"
     transform = reference.with_suffix(".mst")
     dll = ctypes.windll.msi
     shutil.copyfile(package, reference)
-    code = update_identity(reference, namespace, family, install, state_key)
+    code = update_identity(reference, namespace, family, install, state_key, isolate_shell)
     with native_msi_database(package) as original, native_msi_database(reference) as isolated:
         result = dll.MsiDatabaseGenerateTransformW(isolated, original, str(transform), 0, 0)
         if not result:
@@ -321,7 +354,7 @@ def isolated_transform(
     assert msi_property(reference, "ProductCode") == code
     assert msi_property(reference, "ProductVersion") == msi_property(package, "ProductVersion")
     assert msi_property(reference, "UpgradeCode") == family
-    for key, value in sandbox_properties(install, state_key).items():
+    for key, value in sandbox_properties(install, state_key, isolate_shell).items():
         assert msi_property(reference, key) == value
     original = msilib.OpenDatabase(str(package), msilib.MSIDBOPEN_READONLY)
     isolated = msilib.OpenDatabase(str(reference), msilib.MSIDBOPEN_READONLY)
@@ -333,23 +366,52 @@ def isolated_transform(
             for row in msi_records(original, "SELECT `Component`, `ComponentId` FROM `Component`")
         }
         assert actual == expected
-        assert all(row.GetString(3) == "0" for row in transformed_rows if row.GetString(1) in SHELL_COMPONENTS)
+        shell_condition = "NOT GAOJIXU_TEST_INSTALL" if isolate_shell else "0"
+        assert all(row.GetString(3) == shell_condition for row in transformed_rows if row.GetString(1) in SHELL_COMPONENTS)
         assert all(row.GetString(1) == family for row in msi_records(isolated, "SELECT `UpgradeCode` FROM `Upgrade`"))
         for row in msi_records(isolated, "SELECT `Root`, `Key`, `Component_` FROM `Registry`"):
             assert row.GetInteger(1) == 1
-            key = row.GetString(2)
-            if row.GetString(3) == "GaoJiXuAppFiles":
+            key, component = row.GetString(2), row.GetString(3)
+            if component == "GaoJiXuAppFiles":
                 assert key == state_key
+            elif component == "GaoJiXuProtocol":
+                base = isolated_protocol_key(namespace) if isolate_shell else state_key + r"\SuppressedProtocol"
+                assert key in {base, base + r"\DefaultIcon", base + r"\shell\open\command"}
             else:
-                assert key.startswith(state_key + "\\")
-        directory_rows = msi_records(isolated, "SELECT `Directory`, `DefaultDir` FROM `Directory`")
-        assert all(row.GetString(2) == isolated_directory_name(namespace) for row in directory_rows
-                   if row.GetString(1) in {"INSTALLFOLDER", "GaoJiXuMenuFolder"})
+                assert component == "GaoJiXuShortcuts" and key == state_key + r"\ShellShortcuts"
+        directory_rows = msi_records(isolated, "SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`")
+        assert {row.GetString(1): (row.GetString(2), row.GetString(3)) for row in directory_rows
+                if row.GetString(1) in {"INSTALLFOLDER", "GaoJiXuMenuFolder"}} == {
+                    "INSTALLFOLDER": ("LocalAppDataFolder", isolated_directory_name(namespace)),
+                    "GaoJiXuMenuFolder": ("INSTALLFOLDER" if isolate_shell else "ProgramMenuFolder",
+                                          isolated_directory_name(namespace)),
+                }
+        if isolate_shell:
+            verify_isolated_shell_tables(isolated, namespace)
     finally:
         original.Close()
         isolated.Close()
     reference.unlink()
     return code, str(transform)
+
+
+def verify_isolated_shell_tables(database, namespace: uuid.UUID) -> None:
+    # Refuse to install a transformed package with another way to write to the real Shell locations.
+    tables = {row.GetString(1) for row in msi_records(database, "SELECT `Name` FROM `_Tables`")}
+    assert not tables.intersection({"CustomAction", "RemoveRegistry", "DuplicateFile", "MoveFile"})
+    assert not msi_records(database, "SELECT `Property` FROM `Property` WHERE `Property` = 'GAOJIXU_TEST_INSTALL'")
+    links = msi_records(database, "SELECT `Shortcut`, `Directory_`, `Target`, `WkDir`, `Component_` FROM `Shortcut`")
+    assert links and all(row.GetString(2) == "GaoJiXuMenuFolder" and row.GetString(4) == "INSTALLFOLDER"
+                         and row.GetString(3) == "[INSTALLFOLDER]GaoJiXu.exe"
+                         and row.GetString(5) == "GaoJiXuShortcuts" for row in links)
+    app_ids = msi_records(database, "SELECT `Shortcut_`, `PropertyKey`, `PropVariantValue` FROM `MsiShortcutProperty`")
+    assert {(row.GetString(1), row.GetString(2), row.GetString(3)) for row in app_ids} == {
+        (row.GetString(1), "System.AppUserModel.ID", isolated_app_id(namespace)) for row in links
+    }
+    removal = msi_records(database, "SELECT `Component_`, `DirProperty`, `FileName`, `InstallMode` FROM `RemoveFile`")
+    assert {(row.GetString(1), row.GetString(2), row.GetString(3), row.GetInteger(4)) for row in removal} == {
+        ("GaoJiXuAppFiles", "INSTALLFOLDER", "", 2), ("GaoJiXuShortcuts", "GaoJiXuMenuFolder", "", 2),
+    }
 
 
 def msi_exec(root: Path, action: str, target: str, properties: list[str], expected=(0,), *, log_marker=None) -> None:
@@ -434,6 +496,8 @@ def test_workspace():
 def production_scope(upgrade_code: str, menu: Path) -> dict:
     snapshot = {f"MSI product {code}": status for code, status in installed_family(upgrade_code).items()}
     for key, name in ((APP_REGISTRY, "InstallPath"), (APP_REGISTRY, "Shortcuts"),
+                      (PROTOCOL_REGISTRY, ""), (PROTOCOL_REGISTRY, "URL Protocol"),
+                      (PROTOCOL_REGISTRY + r"\DefaultIcon", ""),
                       (PROTOCOL_REGISTRY + r"\shell\open\command", "")):
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
@@ -627,26 +691,62 @@ def exercise_installed_app(
             exercise_monthly_signal(request, profile, integration_cli, env)
 
 
-def legacy_benefit_rows(profile: Path):
+def monthly_rows(profile: Path) -> dict:
     database = profile / "IntegratedFinance" / "Monthly" / "monthly.sqlite"
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         data, = connection.execute("SELECT json FROM state WHERE id = 1").fetchone()
-    state = json.loads(data)
-    return state["benefits"], state["claims"]
+    return json.loads(data)
 
 
-def seed_legacy_benefit(executable: Path, profile: Path, env: dict[str, str]):
+def seed_legacy_benefits(executable: Path, profile: Path, env: dict[str, str], *, rebind: bool) -> dict:
     with installed_app(executable, profile, env) as request:
-        subscription = json.loads(request("/api/state"))["monthly"]["subscriptions"][0]
-        benefit = json.loads(request("/api/monthly/benefit", {
-            "name": "Legacy benefit for upgrade", "kind": "daily", "subscriptionID": subscription["id"],
-        }))["result"]
-        claim = json.loads(request("/api/monthly/claim", {"id": benefit["id"]}))["result"]
-        assert claim["claimed"]
-    benefits, claims = legacy_benefit_rows(profile)
-    assert any(row["id"] == benefit["id"] for row in benefits)
-    assert any(row["id"] == claim["id"] for row in claims)
-    return benefits, claims
+        owner = json.loads(request("/api/state"))["monthly"]["subscriptions"][0]["id"]
+        benefit_path = "/api/monthly/benefit"
+
+        def record_benefit(name: str) -> tuple[dict, str]:
+            benefit = json.loads(request(benefit_path, {"name": name, "kind": "daily", "subscriptionID": owner}))["result"]
+            claim = json.loads(request("/api/monthly/claim", {"id": benefit["id"]}))["result"]
+            assert claim["claimed"]
+            return benefit, claim["id"]
+
+        benefit, claim_id = record_benefit("Legacy benefit for upgrade")
+        if rebind:
+            replacement = json.loads(request("/api/monthly/subscription", {"name": "Legacy replacement", "price": 28}))["result"]
+            benefit = json.loads(request(benefit_path, {**benefit, "subscriptionID": replacement["id"]}))["result"]
+            assert benefit["subscriptionID"] == replacement["id"]
+            record_benefit("Legacy benefit still linked to the original owner")
+    rows = monthly_rows(profile)
+    assert benefit in rows["benefits"]
+    assert any(row["id"] == claim_id and row["subscriptionID"] == owner for row in rows["claims"])
+    if rebind:
+        assert len(rows["claims"]) == 2 and all(row["subscriptionID"] == owner for row in rows["claims"])
+    return rows
+
+
+def exercise_retired_claim_owner(executable: Path, profile: Path, env: dict[str, str], before: dict) -> None:
+    owner = before["claims"][0]["subscriptionID"]
+    with installed_app(executable, profile, env) as request:
+        monthly = json.loads(request("/api/state"))["monthly"]
+        assert any(row["id"] == owner for row in monthly["subscriptions"])
+        result = json.loads(request("/api/monthly/change", {
+            "collection": "subscriptions", "operation": "delete", "id": owner,
+            "expectedRevision": monthly["revision"],
+        }))
+        assert result["ok"]
+    with installed_app(executable, profile, env) as request:
+        monthly = json.loads(request("/api/state"))["monthly"]
+        assert {row["id"] for row in monthly["subscriptions"]} == {
+            row["id"] for row in before["subscriptions"] if row["id"] != owner
+        }
+        assert not {"benefits", "claims"}.intersection(monthly)
+    after = monthly_rows(profile)
+    assert after["claims"] == before["claims"]
+    assert after["benefits"] == [
+        {key: value for key, value in row.items() if key != "subscriptionID" or value != owner}
+        for row in before["benefits"]
+    ]
+    assert after["tombstones"].count(f"deleted|{owner}") == 1
+    print("MSI upgrade preserved both old-owner claim rows after subscription deletion and reopening")
 
 
 def exercise_monthly_signal(request, profile: Path, cli: Path, env: dict[str, str]):
@@ -763,7 +863,10 @@ def verify_checksum(package: Path) -> None:
         assert sidecar == f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {package.name}"
 
 
-def smoke(package: Path, legacy: Path | None, register_shell: bool, upgrade_from: Path | None, isolate_identities=False) -> None:
+def smoke(
+    package: Path, legacy: Path | None, register_shell: bool, upgrade_from: Path | None,
+    isolate_identities=False, isolate_shell=False,
+) -> None:
     verify_checksum(package)
     icon_frames = verify_shell_entries(package)
     product_code = msi_property(package, "ProductCode")
@@ -774,7 +877,9 @@ def smoke(package: Path, legacy: Path | None, register_shell: bool, upgrade_from
     redesigned = version_parts >= (4, 6, 4)
     reviews_csv = version_parts >= (4, 6, 6)
     retired_benefits = version_parts >= BENEFITS_RETIREMENT_VERSION
+    retains_claim_owners = version_parts >= CLAIM_OWNER_RETENTION_VERSION
     upgrade_code = msi_property(package, "UpgradeCode")
+    isolate_identities = isolate_identities or isolate_shell
     if isolate_identities and register_shell:
         raise ValueError("An isolated MSI test may not register the production Shell entries.")
     if not isolate_identities:
@@ -790,7 +895,9 @@ def smoke(package: Path, legacy: Path | None, register_shell: bool, upgrade_from
         previous_has_benefits = previous_version < BENEFITS_RETIREMENT_VERSION
         assert previous_code != product_code
     protocol_key = PROTOCOL_REGISTRY
-    menu = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "搞积蓄"
+    production_menu = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "搞积蓄"
+    menu = production_menu
+    shell_enabled = register_shell or isolate_shell
     if register_shell and (read_registry(protocol_key, "URL Protocol") is not None or menu.exists()):
         raise RuntimeError("The current Windows account already has GaoJiXu Shell integration.")
     with test_workspace() as root:
@@ -805,12 +912,20 @@ def smoke(package: Path, legacy: Path | None, register_shell: bool, upgrade_from
         if isolate_identities:
             namespace = uuid.uuid4()
             test_family = msi_guid(namespace)
-            production_before = production_scope(upgrade_code, menu)
+            production_before = production_scope(upgrade_code, production_menu)
             ensure_no_installed_version(test_family)
-            product_code, current_transform = isolated_transform(package, root, namespace, test_family, install, test_key)
+            if isolate_shell:
+                menu = install / isolated_directory_name(namespace).split("|", 1)[1]
+                protocol_key = isolated_protocol_key(namespace)
+                assert not menu.exists() and read_registry(protocol_key, "URL Protocol") is None
+            product_code, current_transform = isolated_transform(
+                package, root, namespace, test_family, install, test_key, isolate_shell,
+            )
             current_instance = ["MSINEWINSTANCE=1", "TRANSFORMSSECURE=1", f"TRANSFORMS={current_transform}"]
             if upgrade_from:
-                previous_code, previous_transform = isolated_transform(upgrade_from, root, namespace, test_family, install, test_key)
+                previous_code, previous_transform = isolated_transform(
+                    upgrade_from, root, namespace, test_family, install, test_key, isolate_shell,
+                )
                 previous_instance = ["MSINEWINSTANCE=1", "TRANSFORMSSECURE=1", f"TRANSFORMS={previous_transform}"]
             for code in (product_code, previous_code):
                 if code:
@@ -819,12 +934,12 @@ def smoke(package: Path, legacy: Path | None, register_shell: bool, upgrade_from
 
         def run_msi(action, target, arguments, **expectation):
             if isolate_identities:
-                verify_production_scope(upgrade_code, menu, production_before)
+                verify_production_scope(upgrade_code, production_menu, production_before)
             try:
                 msi_exec(root, action, target, arguments, **expectation)
             finally:
                 if isolate_identities:
-                    verify_production_scope(upgrade_code, menu, production_before)
+                    verify_production_scope(upgrade_code, production_menu, production_before)
 
         runtime = root / "runtime"
         runtime.mkdir()
@@ -836,19 +951,21 @@ def smoke(package: Path, legacy: Path | None, register_shell: bool, upgrade_from
         cli = install / "GaoJiXu-cli.exe"
         library = None
         historical_benefits = None
+        previous_shortcuts = None
         try:
             if upgrade_from:
                 run_msi("/i", str(upgrade_from), properties + previous_instance)
                 assert ctypes.windll.msi.MsiQueryProductStateW(previous_code) == 5
-                if register_shell and previous_has_benefits:
-                    assert (menu / BENEFITS_LINK).is_file()
+                if shell_enabled and previous_has_benefits:
+                    previous_shortcuts = {link.name for link in menu.glob("*.lnk") if link.is_file()}
+                    assert len(previous_shortcuts) == len(WIDGET_TYPES) + 2 and BENEFITS_LINK in previous_shortcuts
                 if previous_transform:
                     verify_registered_transform(previous_code, previous_transform)
                 assert not profile.exists()
                 library = legacy_fixture(profile, cli, None, env)
                 exercise_installed_app(app, profile, library, env)
                 if retired_benefits and previous_has_benefits:
-                    historical_benefits = seed_legacy_benefit(app, profile, env)
+                    historical_benefits = seed_legacy_benefits(app, profile, env, rebind=retains_claim_owners)
                 original = data_manifest(profile)
             run_msi("/i", str(package), properties + current_instance)
             if current_transform:
@@ -863,10 +980,14 @@ def smoke(package: Path, legacy: Path | None, register_shell: bool, upgrade_from
                 check_icon_resources(cli, icon_frames)
                 print(f"MSI and installed x64 icon frames match, selected exactly by User32: {sorted(icon_frames)}")
             assert Path(read_registry(test_key, "InstallPath")) == install
-            if register_shell:
+            if shell_enabled:
                 assert read_registry(protocol_key + r"\shell\open\command") == f'"{app}" "%1"'
                 assert len(list(menu.glob("*.lnk"))) == len(WIDGET_TYPES) + (1 if retired_benefits else 2)
                 assert (menu / BENEFITS_LINK).is_file() != retired_benefits
+                if retired_benefits and previous_shortcuts is not None:
+                    assert {link.name for link in menu.glob("*.lnk") if link.is_file()} == previous_shortcuts - {BENEFITS_LINK}
+                if isolate_shell:
+                    assert read_registry(test_key + r"\ShellShortcuts", "Shortcuts") == 1
             assert subprocess.check_output([str(cli), "--version"], env=env, text=True, timeout=30).strip() == version
             if library is None:
                 assert not profile.exists()
@@ -876,10 +997,14 @@ def smoke(package: Path, legacy: Path | None, register_shell: bool, upgrade_from
                                    integration_cli=integration_cli, redesigned=redesigned,
                                    retired_benefits=retired_benefits)
             if historical_benefits is not None:
-                assert legacy_benefit_rows(profile) == historical_benefits
+                after = monthly_rows(profile)
+                assert all(after[key] == historical_benefits[key] for key in ("benefits", "claims"))
                 print("MSI upgrade preserved historical benefits and claims through installed-app writes")
-                if register_shell:
-                    print("MSI upgrade removed the old benefits shortcut from the Start menu")
+                if shell_enabled:
+                    print("MSI upgrade removed the old benefits .lnk from the isolated shortcut directory"
+                          if isolate_shell else "MSI upgrade removed the old benefits shortcut from the Start menu")
+                if retains_claim_owners:
+                    exercise_retired_claim_owner(app, profile, env, historical_benefits)
             if reviews_csv:
                 exercise_csv_review(app, profile, env)
             exercise_protected_library(app, root / "只读验证", env)
@@ -893,7 +1018,7 @@ def smoke(package: Path, legacy: Path | None, register_shell: bool, upgrade_from
                 assert data_manifest(profile) == data_hashes
         finally:
             if isolate_identities:
-                verify_production_scope(upgrade_code, menu, production_before)
+                verify_production_scope(upgrade_code, production_menu, production_before)
             for installed_code in (product_code, previous_code):
                 if installed_code and ctypes.windll.msi.MsiQueryProductStateW(installed_code) == 5:
                     run_msi("/x", installed_code, properties)
@@ -904,11 +1029,14 @@ def smoke(package: Path, legacy: Path | None, register_shell: bool, upgrade_from
                 pass
             if isolate_identities:
                 assert not installed_family(test_family)
-                verify_production_scope(upgrade_code, menu, production_before)
+                verify_production_scope(upgrade_code, production_menu, production_before)
         assert not app.exists() and not cli.exists()
         assert data_manifest(profile) == data_hashes
-        if register_shell:
+        if shell_enabled:
             assert read_registry(protocol_key, "URL Protocol") is None and not menu.exists()
+            assert read_registry(protocol_key + r"\shell\open\command") is None
+            if isolate_shell:
+                assert read_registry(test_key + r"\ShellShortcuts", "Shortcuts") is None
     print("MSI smoke passed: installation, x64 app and CLI, assets, protected data, ledger, monthly SQLite, widgets, uninstall")
     if upgrade_from:
         print("MSI upgrade passed: previous product replaced, downgrade blocked, previous data and settings preserved")
@@ -916,6 +1044,8 @@ def smoke(package: Path, legacy: Path | None, register_shell: bool, upgrade_from
         print("MSI migration passed: isolated schema 22 library migrated to schema 24")
     if isolate_identities:
         print("MSI scope verified: test-only identity transforms, production registration preserved")
+    if isolate_shell:
+        print("MSI Shell smoke passed: physical shortcuts and isolated URI registration installed and removed")
 
 
 if __name__ == "__main__":
@@ -926,5 +1056,7 @@ if __name__ == "__main__":
     isolation = parser.add_mutually_exclusive_group()
     isolation.add_argument("--register-shell", action="store_true", help="Use only with a disposable Windows account.")
     isolation.add_argument("--isolate-identities", action="store_true", help="Use ephemeral instance transforms when the production product family is already installed.")
+    isolation.add_argument("--isolate-shell", action="store_true", help="Test Shell registration with ephemeral product, shortcut and URI identities.")
     args = parser.parse_args()
-    smoke(args.package.resolve(strict=True), args.legacy_cli, args.register_shell, args.upgrade_from, args.isolate_identities)
+    smoke(args.package.resolve(strict=True), args.legacy_cli, args.register_shell, args.upgrade_from,
+          args.isolate_identities, args.isolate_shell)

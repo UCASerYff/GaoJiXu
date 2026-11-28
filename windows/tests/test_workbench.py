@@ -89,8 +89,62 @@ def test_recurring_expenses_preserve_legacy_benefits(tmp_path):
     assert active["claims"] == [claim] and active["benefits"] == [benefit]
     dispatch(store, "/api/monthly/change", {"collection": "subscriptions", "operation": "delete", "id": sub["id"]})
     active = monthly._require(tmp_path)
-    assert active["claims"] == [{**claim, "subscriptionID": legacy_id}]
+    assert active["claims"] == [claim]
     assert active["benefits"] == [{key: value for key, value in benefit.items() if key != "subscriptionID"}]
+
+
+def test_deleting_subscription_keeps_legacy_claims_with_retired_owner(tmp_path):
+    now = datetime(2026, 11, 27, 10, tzinfo=timezone.utc)
+    store = Store(tmp_path, tz=timezone.utc, now=lambda: now)
+    store.create_library()
+    store.create_monthly()
+    old_sub = monthly.save_subscription(tmp_path, {"name": "原订阅", "price": 20, "start": "2026-11-26"}, store.now)
+    current_plan = {"name": "改绑后订阅", "price": 30, "start": "2026-11-26"}
+    current_sub = monthly.save_subscription(tmp_path, current_plan, store.now)
+    for sub in (old_sub, current_sub):
+        bill = next(row for row in store.snapshot()["monthly"]["bills"] if row["subscriptionID"] == sub["id"])
+        dispatch(store, "/api/monthly/pay", {**bill, "billID": bill["id"], "id": None, "paidAt": "2026-11-27"})
+        monthly.save_review(tmp_path, {"subscriptionID": sub["id"], "month": "2026-11", "rating": 2}, store.now)
+    event = monthly.save_event(tmp_path, {"name": "原订阅事项", "deadline": "2026-11-27T09:30",
+                                         "subscriptionID": old_sub["id"]}, store.now)
+    benefit = {"id": monthly.new_id(), "name": "改绑过的旧权益", "kind": "weekly",
+               "subscriptionID": current_sub["id"], "createdAt": cocoa_json(now),
+               "archived": True, "note": "保留既有归属"}
+    recorded = {"subscriptionID": old_sub["id"], "date": cocoa_json(now - timedelta(days=1)),
+                "recordedAt": cocoa_json(now), "backfill": True}
+    claims = [
+        {**recorded, "id": f"{old_sub['id']}|daily|2026-11-26"},
+        {**recorded, "id": f"{benefit['id']}|weekly|2026-11-23"},
+    ]
+    state = monthly._require(tmp_path)
+    state["benefits"], state["claims"] = [benefit], claims
+    monthly._save(tmp_path, state, store.now)
+
+    delete = {"collection": "subscriptions", "operation": "delete", "id": old_sub["id"]}
+    revision = monthly._require(tmp_path).revision
+    dispatch(store, "/api/monthly/change", {**delete, "expectedRevision": revision})
+    active = monthly._require(tmp_path)
+    assert active["subscriptions"] == [current_sub]
+    assert active["payments"] == [payment for payment in state["payments"] if payment["subscriptionID"] == current_sub["id"]]
+    assert active["reviews"] == [review for review in state["reviews"] if review["subscriptionID"] == current_sub["id"]]
+    assert active["events"] == [{key: value for key, value in event.items() if key != "subscriptionID"}]
+    assert active["benefits"] == [benefit]
+    assert active["claims"] == claims
+    tombstone = f"deleted|{old_sub['id']}"
+    assert active["tombstones"].count(tombstone) == 1
+
+    dispatch(store, "/api/monthly/subscription", {**current_plan, "id": current_sub["id"], "note": "后续编辑"})
+    reopened = monthly._require(tmp_path)
+    assert reopened["subscriptions"][0]["note"] == "后续编辑"
+    assert reopened["claims"] == claims
+    assert reopened["tombstones"].count(tombstone) == 1
+    database = monthly.directory_for(tmp_path) / "monthly.sqlite"
+    before_retry = database.read_bytes()
+    with pytest.raises(AppError, match="固定支出刚被更新"):
+        dispatch(store, "/api/monthly/change", {**delete, "expectedRevision": revision})
+    with pytest.raises(AppError, match="记录已变化。"):
+        dispatch(store, "/api/monthly/change", delete)
+    assert database.read_bytes() == before_retry
 
 
 def test_deeplink_targets_and_single_running_server(tmp_path, monkeypatch):

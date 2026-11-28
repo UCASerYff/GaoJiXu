@@ -10,6 +10,79 @@ import Foundation
     do { try f() } catch { rejected = true }
     try check(rejected, "操作应当被拒绝")
   }
+  static func checkSubscriptionDeletionHistory(in directory: URL, now: Date) throws {
+    let removed = MonthlyFinanceSubscription(
+      name: "原订阅", plans: [MonthlyFinancePlan(start: now, anchor: now, price: 10)])
+    let retained = MonthlyFinanceSubscription(
+      name: "现订阅", plans: [MonthlyFinancePlan(start: now, anchor: now, price: 20)])
+    let rebound = MonthlyFinanceBenefitItem(name: "改绑权益", kind: .daily, subscriptionID: retained.id)
+    let independent = MonthlyFinanceBenefitItem(name: "独立权益", kind: .weekly)
+    let linked = MonthlyFinanceBenefitItem(name: "原订阅权益", kind: .daily, subscriptionID: removed.id)
+    let event = MonthlyFinanceEvent(name: "原订阅事项", deadline: now, subscriptionID: removed.id)
+    let history = [
+      MonthlyFinanceClaim(
+        id: "\(rebound.id)|daily|2026-11-02", subscriptionID: removed.id, date: now,
+        recordedAt: now.addingTimeInterval(60), backfill: true),
+      MonthlyFinanceClaim(
+        id: "\(independent.id)|weekly|2026-11-02", subscriptionID: removed.id, date: now,
+        recordedAt: now),
+      MonthlyFinanceClaim(
+        id: "\(linked.id)|daily|2026-11-02", subscriptionID: removed.id, date: now,
+        recordedAt: now),
+      MonthlyFinanceClaim(
+        id: "\(removed.id)|weekly|2026-11-02", subscriptionID: removed.id, date: now,
+        recordedAt: now),
+      MonthlyFinanceClaim(
+        id: "\(rebound.id)|daily|2026-11-03", subscriptionID: retained.id,
+        date: now.addingTimeInterval(86_400), recordedAt: now.addingTimeInterval(86_400)),
+    ]
+    try MonthlyFinanceMigration.initializeNew(directory: directory, legacyEvidence: [])
+    let db = try MonthlyFinanceDatabase(directory: directory, readOnly: false)
+    try db.transaction {
+      $0.subscriptions = [removed, retained]
+      $0.benefits = [rebound, independent, linked]
+      $0.claims = history
+      $0.events = [event]
+      $0.legacyRewardIDs = ["claim|preserved"]
+    }
+    try db.transaction { try MonthlyFinanceEngine.removeSubscription(&$0, expected: removed) }
+    let saved = try MonthlyFinanceDatabase(directory: directory).read()
+    var detached = linked
+    detached.subscriptionID = nil
+    var detachedEvent = event
+    detachedEvent.subscriptionID = nil
+    try check(
+      saved.subscriptions == [retained] && saved.claims == history
+        && saved.benefits == [rebound, independent, detached] && saved.events == [detachedEvent]
+        && saved.tombstones.contains("deleted|\(removed.id)")
+        && saved.legacyRewardIDs == ["claim|preserved"],
+      "删除原订阅后，改绑、独立、解绑和旧计划的领取资料应完整保留")
+    try rejects {
+      try db.transaction { try MonthlyFinanceEngine.removeSubscription(&$0, expected: removed) }
+    }
+    try rejects {
+      try db.transaction { state in
+        state.tombstones.remove("deleted|\(removed.id)")
+        state.tombstones.insert("deleted-benefit|\(removed.id)")
+      }
+    }
+    try check(try db.read() == saved, "重复删除或无有效订阅墓碑的写入不应修改历史资料")
+    var edited = retained
+    edited.note = "保留历史后的普通编辑"
+    try db.transaction {
+      try MonthlyFinanceEngine.saveSubscription(&$0, input: edited, expected: retained, effectiveAt: now, now: now)
+    }
+    let reopened = try MonthlyFinanceDatabase(directory: directory).read()
+    try check(
+      reopened.subscriptions.first?.note == edited.note && reopened.claims == history,
+      "历史资料应在重新保存和重新打开后保持原样")
+    var arbitraryOrphan = reopened
+    arbitraryOrphan.claims[0].subscriptionID = UUID()
+    try rejects { try MonthlyFinanceEngine.validate(arbitraryOrphan) }
+    var invalidBenefit = reopened
+    invalidBenefit.benefits[0].subscriptionID = removed.id
+    try rejects { try MonthlyFinanceEngine.validate(invalidBenefit) }
+  }
   static func main() throws {
     let fm = FileManager.default
     let base = fm.temporaryDirectory.appendingPathComponent(
@@ -164,11 +237,10 @@ import Foundation
     let detached = try db.read()
     var detachedBenefit = linked
     detachedBenefit.subscriptionID = nil
-    var detachedClaim = seed.claims[1]
-    detachedClaim.subscriptionID = linked.id
     try check(
-      detached.benefits == [ind, detachedBenefit]
-        && detached.claims == [seed.claims[0], detachedClaim]
+      detached.subscriptions.isEmpty && detached.payments.isEmpty && detached.reviews.isEmpty
+        && detached.benefits == [ind, detachedBenefit]
+        && detached.claims == seed.claims
         && detached.legacyRewardIDs == original.legacyRewardIDs, "解除订阅损坏了旧权益或打卡")
     // The earliest snapshots kept the benefit on the subscription plan, without a benefits array.
     let olderClaim = MonthlyFinanceClaim(
@@ -200,6 +272,7 @@ import Foundation
     try check(
       olderDetached.benefits == [olderBenefit] && olderDetached.claims == [olderClaim],
       "解除旧式订阅不应删除仍有历史所有者的打卡")
+    try checkSubscriptionDeletionHistory(in: base.appendingPathComponent("subscription-deletion"), now: now)
     try fm.removeItem(at: marker)
     try rejects { _ = try db.read() }
     try rejects { try db.transaction { $0.events = [] } }

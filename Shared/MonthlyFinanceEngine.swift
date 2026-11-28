@@ -229,7 +229,13 @@ extension MonthlyFinanceEngine {
           && parts[1].range(of: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", options: .regularExpression) != nil,
         "支付标识与订阅或账期不符。")
     }
-    let owners = ids.union(benefits)
+    // Retired claims can still refer to a deleted subscription by either of their stored IDs.
+    let deletedSubscriptionPrefix = "deleted|"
+    let deletedSubscriptionIDs = Set(s.tombstones.compactMap { marker -> UUID? in
+      guard marker.hasPrefix(deletedSubscriptionPrefix) else { return nil }
+      return UUID(uuidString: String(marker.dropFirst(deletedSubscriptionPrefix.count)))
+    })
+    let owners = ids.union(benefits).union(deletedSubscriptionIDs)
     for c in s.claims {
       let k = c.id.split(separator: "|", omittingEmptySubsequences: false)
       try expect(
@@ -295,19 +301,10 @@ extension MonthlyFinanceEngine {
   ) throws {
     guard s.subscriptions.contains(expected) else { throw MonthlyFinanceError("订阅已变化。") }
     let id = expected.id
-    // Retained benefit claims keep their benefit owner when the subscription is deleted.
-    let detached = s.benefits.filter { $0.subscriptionID == id }
     s.subscriptions.removeAll { $0.id == id }
     s.payments.removeAll { $0.subscriptionID == id }
     s.reviews.removeAll { $0.subscriptionID == id }
-    s.claims.removeAll { c in
-      c.subscriptionID == id && !detached.contains { c.id.hasPrefix("\($0.id)|") }
-    }
-    for b in detached {
-      for j in s.claims.indices where s.claims[j].id.hasPrefix("\(b.id)|") {
-        s.claims[j].subscriptionID = b.id
-      }
-    }
+    // The deletion marker below keeps historical claim references valid without rewriting them.
     for i in s.benefits.indices where s.benefits[i].subscriptionID == id {
       s.benefits[i].subscriptionID = nil
     }
